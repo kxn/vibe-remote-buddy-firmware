@@ -60,7 +60,9 @@ static void fail_init(rc003_adapter_t *a,const char *cause,bool invalidate_cache
     bool timed_out=strstr(cause,"timeout")!=NULL;
     rbp_fault_record(RBP_FAULT_ADAPTER,a->state,a->last_att_error,timed_out);
     DT(DT_HID,DT_ERROR,3,a->state,a->last_att_error,a->map_len,a->char_count);
-    uint16_t values[]={a->state,a->last_att_error,a->map_len,a->char_count,(uint8_t)a->cur_char};
+    /* I= carries the admission gate code when a stage fails there; otherwise
+     * the character index under discovery, as before. */
+    uint16_t values[]={a->state,a->last_att_error,a->map_len,a->char_count,a->fail_cause?a->fail_cause:(uint8_t)a->cur_char};
     /* Fixed value offsets in the template; searching for a field letter
      * would land inside hex digits (state 0x0E contains 'E'). */
     static const uint16_t at[]={15,20,25,32,37};
@@ -140,8 +142,10 @@ static uint16_t key_slot(const rc003_adapter_t *a,uint16_t key_id)
  * reports. Built-in map_crc=0 profiles retain measured defaults. Audio and
  * protocol-specific voice reports are never interpreted by this key table. */
 static bool variant_report(const rc003_adapter_t *a,uint8_t report,const uint8_t *p,unsigned n,uint64_t *keys,bool *handled) {
-    *handled=a->variant.map_crc && (report==1||report==3);*keys=0;
-    for(unsigned i=0;i<a->variant.raw_count;i++)if(a->variant.raw_keys[i].report==report)*handled=true;
+    /* The learned keyboard profile is the 8-byte boot-shaped report 1 and the
+     * 2-byte report 3. Any other payload on those ids belongs to the parsed
+     * Report Map (Chromecast G9N9N: report 1, 2 bytes). */
+    *handled=a->variant.map_crc && ((report==1&&n==8)||(report==3&&n==2));*keys=0;
     if(!*handled)return true;
     if(!p || (report==1&&(n!=8||p[0]||p[1])) || (report==3&&n!=2))return false;
     for(unsigned i=0;i<a->variant.raw_count;i++)if(a->variant.raw_keys[i].report==report) {
@@ -152,11 +156,14 @@ static bool variant_report(const rc003_adapter_t *a,uint8_t report,const uint8_t
     }
     return true;
 }
-/* A learned ATVV-only voice trigger has no HID raw mapping for Voice. */
+/* A learned ATVV-only voice trigger has no HID raw mapping for Voice.
+ * Descriptor-decoded reports carry 16-bit usages and are decoded by field, so
+ * a raw entry for them cannot fire and must not disable the ATVV trigger. */
 static bool protocol_voice(const rc003_adapter_t *a) {
     if(!a->variant.map_crc || a->variant.family!=1)return false;
     for(unsigned i=0;i<a->variant.raw_count;i++)
-        if(a->variant.raw_keys[i].key==RBP_KEY_VOICE)return false;
+        if(a->variant.raw_keys[i].key==RBP_KEY_VOICE &&
+           (a->variant.raw_keys[i].report==3 || a->variant.raw_keys[i].usage<=255))return false;
     return true;
 }
 static void legacy_key(rc003_adapter_t *a,bool down);
@@ -920,11 +927,19 @@ void rc003_adapter_on_gatt(rc003_adapter_t *a, const rbp_gatt_evt_t *evt)
             }
             /* BlueZ reads before writing. Verify a needed mode change as
              * WriteNoRsp SUCCESS only means accepted by the local stack. */
-            if(evt->len!=1 || !evt->value || evt->value[0]>1 ||
-               (a->state==ST_VERIFY_PROTOCOL_MODE && evt->value[0]!=1)) {
-                fail_initialization(a,"protocol mode value");return;
+            if(evt->len==1 && evt->value && evt->value[0]<=1) {
+                if(a->state==ST_VERIFY_PROTOCOL_MODE && evt->value[0]!=1) {
+                    fail_initialization(a,"protocol mode value");return;
+                }
+                start_op(a,evt->value[0]==1?(a->restoring?restore_profile_step(a):ST_FIND_MAP_CHAR):ST_SET_PROTOCOL_MODE,a->now_ms);
+            } else {
+                /* A remote that stores Protocol Mode as a wider value or
+                 * reports an out-of-range byte still publishes the same
+                 * Report Map. The mode byte does not change that contract,
+                 * so record it and continue instead of denying the device. */
+                DT(DT_HID,DT_INFO,9,a->state,a->protocol_mode_length,a->protocol_mode_value,0);
+                start_op(a,a->restoring?restore_profile_step(a):ST_FIND_MAP_CHAR,a->now_ms);
             }
-            start_op(a,evt->value[0]==1?(a->restoring?restore_profile_step(a):ST_FIND_MAP_CHAR):ST_SET_PROTOCOL_MODE,a->now_ms);
             begin_next(a,a->now_ms);
         } else if(evt->type==RBP_GATT_EVT_PROC_ERROR)handle_op_failure(a);
         break;
@@ -1010,15 +1025,12 @@ void rc003_adapter_on_gatt(rc003_adapter_t *a, const rbp_gatt_evt_t *evt)
             if(n)memcpy(a->map_buf + a->map_len, evt->value, n);
             a->map_len += n;
             if (evt->proc_complete) {
-                if(a->variant.resolve && !a->variant.resolve(a,rbp_crc32c(a->map_buf,a->map_len))){fail_initialization(a,"model fingerprint unknown or ambiguous; select model");return;}
+                if(a->variant.resolve && !a->variant.resolve(a,rbp_crc32c(a->map_buf,a->map_len))){a->fail_cause=1;fail_initialization(a,"model fingerprint unknown or ambiguous; select model");return;}
                 bool declared=a->variant.map_crc && rbp_crc32c(a->map_buf,a->map_len)==a->variant.map_crc;
-                if(a->variant.map_crc&&!declared){fail_initialization(a,"model report map mismatch");return;}
-                if(a->protocol_mode_unverified && !legacy_empty_protocol_mode(a)) {
-                    fail_initialization(a,"protocol mode empty");return;
-                }
+                if(a->variant.map_crc&&!declared){a->fail_cause=2;fail_initialization(a,"model report map mismatch");return;}
                 a->legacy.selected=declared && a->variant.family==3;
                 a->unicom.selected=(declared&&a->variant.family==2)||(a->map_len==sizeof unicom_map && !memcmp(a->map_buf,unicom_map,sizeof unicom_map));
-                if(a->variant.family && (a->legacy.selected?3:a->unicom.selected?2:1)!=a->variant.family){fail_initialization(a,"model protocol mismatch");return;}
+                if(a->variant.family && (a->legacy.selected?3:a->unicom.selected?2:1)!=a->variant.family){a->fail_cause=4;fail_initialization(a,"model protocol mismatch");return;}
                 if(a->unicom.selected) {
                     memset(&a->map,0,sizeof a->map);
                     static const uint8_t ids[]={1,3,0xfc,0xf8,0xf9,4};
@@ -1026,14 +1038,24 @@ void rc003_adapter_on_gatt(rc003_adapter_t *a, const rbp_gatt_evt_t *evt)
                     for(unsigned i=0;i<sizeof ids;i++)a->map.inputs[i].report_id=ids[i];
                 }
                 if (!a->unicom.selected && !hogp_report_map_parse(a->map_buf, a->map_len, &a->map)) {
+                    a->fail_cause=5;
                     handle_op_failure(a);
                     return;
+                }
+                /* Some hosts keep Protocol Mode write-only and still always send
+                 * Report-protocol payloads (Chromecast G9N9N). A map that
+                 * describes every input report is enough to proceed; reject only
+                 * when both the mode and the profile stay unknown. */
+                if(a->protocol_mode_unverified && !legacy_empty_protocol_mode(a) &&
+                   !a->unicom.selected && !a->map.input_count) {
+                    a->fail_cause=3;
+                    fail_initialization(a,"protocol mode empty");return;
                 }
                 /* Independent RC003 receiver documents boot-shaped payloads
                  * despite this exact 86-byte Map. Scope compatibility to it. */
                 a->rc003_boot_layout=(a->map_len==86 && rbp_crc32c(a->map_buf,86)==0x6bd7daad);
 #ifdef RBP_STANDALONE
-                if(!declared && !a->rc003_boot_layout && !a->unicom.selected) {fail_initialization(a,"unsupported standalone profile");return;}
+                if(!declared && !a->rc003_boot_layout && !a->unicom.selected) {a->fail_cause=6;fail_initialization(a,"unsupported standalone profile");return;}
 
 #endif
 #ifndef RBP_SIMULATOR
@@ -1041,6 +1063,7 @@ void rc003_adapter_on_gatt(rc003_adapter_t *a, const rbp_gatt_evt_t *evt)
                  * as RC003. Only the two measured layouts are product profiles.
                  * The synthetic simulator exercises additional generic HID fields. */
                 if(!declared && !a->rc003_boot_layout && !a->unicom.selected) {
+                    a->fail_cause=7;
                     fail_initialization(a,"unsupported HID profile");return;
                 }
 #endif
@@ -1333,6 +1356,17 @@ void rc003_adapter_on_gatt(rc003_adapter_t *a, const rbp_gatt_evt_t *evt)
                 return;
             }
             finish_voice_ready(a);
+#ifdef RBP_STANDALONE
+            /* Hold-to-talk remotes (Chromecast G9N9N) have no HID microphone
+             * key: the accepted ATVV session is the only press evidence. */
+            if(protocol_voice(a) && evt->value && a->atvv.caps_valid &&
+               a->atvv.caps.interaction==3) {
+                if(evt->value[0]==0x04u && valid)
+                    standalone_peer_voice_key(a->server,true,a->now_ms);
+                else if(evt->value[0]==0x00u)
+                    standalone_peer_voice_key(a->server,false,a->now_ms);
+            }
+#endif
         } else if (a->atvv_present && evt->handle == a->atvv_audio_handle) {
             rc003_atvv_on_audio(&a->atvv, evt->value, evt->len);
         } else if (evt->handle == a->bat_value_handle && evt->len >= 1) {

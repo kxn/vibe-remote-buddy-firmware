@@ -158,10 +158,47 @@ static void report_layout(void) {
     assert(globe == 1 && modifiers == 8 && keys == 1 && consumers == 8);
 }
 
+/* Chromecast Remote G9N9N (ANd/rc003 family): one 2-byte Consumer report
+ * whose slots carry a 1-based index into an explicit 17-usage list. */
+static void chromecast_layout(void) {
+    /* Captured from a G9N9N: report 1 is a 6-byte keyboard array, report 2 an
+     * index into 13 consumer usages with a wider logical range (1..15). */
+    static const uint8_t descriptor[] = {
+        0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x05,0x07,0x09,0x80,0x09,0x81,
+        0x15,0x01,0x25,0x02,0x75,0x08,0x95,0x06,0x81,0x00,0xc0,
+        0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,0x09,0x42,0x09,0x43,0x09,0x44,
+        0x09,0x45,0x09,0x41,0x0a,0x24,0x02,0x0a,0x23,0x02,0x0a,0x21,0x02,0x09,
+        0xe2,0x09,0x77,0x09,0x78,0x09,0x30,0x0a,0x86,0x01,0x15,0x01,0x25,0x0f,
+        0x75,0x08,0x95,0x02,0x81,0x00,0xc0};
+    hogp_report_map_t map;
+    uint64_t keys = 0;
+    assert(sizeof descriptor == 74);
+    assert(hogp_report_map_parse(descriptor, sizeof descriptor, &map));
+    assert(map.input_count == 2);
+    assert(map.inputs[0].report_id == 1 && map.inputs[0].bytes == 6);
+    assert(map.inputs[1].report_id == 2 && map.inputs[1].bytes == 2);
+    assert(map.field_count == 2 && map.fields[1].indexed && map.fields[1].usage_count == 13);
+    const uint8_t up[] = {1, 0};
+    assert(hogp_decode_report(&map, 2, up, 2, &keys) && keys == (UINT64_C(1) << RBP_KEY_UP));
+    const uint8_t ok[] = {5, 0};
+    assert(hogp_decode_report(&map, 2, ok, 2, &keys) && keys == (UINT64_C(1) << RBP_KEY_OK));
+    const uint8_t voice[] = {8, 0};
+    assert(hogp_decode_report(&map, 2, voice, 2, &keys) && keys == (UINT64_C(1) << RBP_KEY_VOICE));
+    const uint8_t mute[] = {9, 0};
+    assert(hogp_decode_report(&map, 2, mute, 2, &keys) && keys == (UINT64_C(1) << RBP_KEY_MUTE));
+    const uint8_t input[] = {13, 0};
+    assert(hogp_decode_report(&map, 2, input, 2, &keys) && keys == (UINT64_C(1) << RBP_KEY_TV));
+    const uint8_t release[] = {0, 0};
+    assert(hogp_decode_report(&map, 2, release, 2, &keys) && keys == 0);
+    const uint8_t unlisted[] = {14, 0}; /* logical range exceeds the usage list */
+    assert(hogp_decode_report(&map, 2, unlisted, 2, &keys) && keys == 0);
+}
+
 int main(void) {
     host_detection();
     voice_bindings();
     report_layout();
+    chromecast_layout();
     puts("Host detection, voice bindings and USB native Fn report layout passed.");
     return 0;
 }

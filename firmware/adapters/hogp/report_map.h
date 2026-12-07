@@ -27,10 +27,14 @@ typedef struct {
 } hogp_input_report_t;
 
 #define HOGP_MAX_FIELDS 64
+/* Explicit usage list for index-keyed arrays that carry no Usage Min/Max. */
+#define HOGP_MAX_ARRAY_USAGES 64
 typedef struct {
     uint16_t offset, page, usage_min, usage_max, logical_min;
     uint8_t report_id, size, count;
     bool variable;
+    bool indexed;      /* usages from map->array_usages, not Usage Min/Max */
+    uint8_t usage_base, usage_count;
 } hogp_field_t;
 typedef struct {
     hogp_field_t fields[HOGP_MAX_FIELDS];
@@ -38,6 +42,8 @@ typedef struct {
     hogp_input_report_t inputs[HOGP_MAX_INPUT_REPORTS];
     uint8_t input_count;
     bool uses_report_ids;
+    uint16_t array_usages[HOGP_MAX_ARRAY_USAGES];
+    uint8_t array_usage_count;
 } hogp_report_map_t;
 
 /* Parse a Report Map descriptor.  Returns false on malformed/unsupported. */

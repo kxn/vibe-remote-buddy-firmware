@@ -60,8 +60,27 @@ bool hogp_report_map_parse(const uint8_t *d,size_t len,hogp_report_map_t *out) {
                             f->report_id=g.id;f->offset=r->bits+j*g.size;f->size=g.size;f->count=1;
                             f->page=usage>>16;f->usage_min=f->usage_max=usage&65535;f->variable=true;
                         }
+                    } else if(!have_min) {
+                        /* Index-keyed array (Chromecast G9N9N): the descriptor
+                         * lists every usage explicitly and the report carries a
+                         * logical index into that list, without Min/Max. */
+                        /* Some descriptors declare a wider logical range than
+                         * the usage list (G9N9N: 1..15 for 13 usages), so the
+                         * range is only sanity-checked here and decode skips
+                         * indices past the listed usages. */
+                        if(!nu || nu>HOGP_MAX_ARRAY_USAGES || g.lmin>65535 || g.lmax>65535 ||
+                           g.lmax<g.lmin)return false;
+                        for(unsigned j=1;j<nu;j++)if((usages[j]>>16)!=(usages[0]>>16))return false;
+                        if(out->array_usage_count+nu>HOGP_MAX_ARRAY_USAGES ||
+                           out->field_count==HOGP_MAX_FIELDS)return false;
+                        hogp_field_t *f=&out->fields[out->field_count++];f->report_id=g.id;
+                        f->offset=r->bits;f->size=g.size;f->count=g.count;
+                        f->page=usages[0]>>16;f->logical_min=g.lmin;
+                        f->indexed=true;f->usage_base=out->array_usage_count;
+                        f->usage_count=(uint8_t)nu;
+                        for(unsigned j=0;j<nu;j++)out->array_usages[out->array_usage_count++]=usages[j];
                     } else {
-                        if(!have_min || g.lmin>65535 || g.lmax>65535 || g.lmax<g.lmin)return false;
+                        if(g.lmin>65535 || g.lmax>65535 || g.lmax<g.lmin)return false;
                         if(out->field_count==HOGP_MAX_FIELDS)return false;
                         hogp_field_t *f=&out->fields[out->field_count++];f->report_id=g.id;
                         f->offset=r->bits;f->size=g.size;f->count=g.count;f->page=umin>>16;
@@ -122,6 +141,12 @@ uint16_t hogp_usage_to_key(uint16_t usage_page, uint16_t usage)
         case 0x0E9: return RBP_KEY_VOLUME_UP;
         case 0x0EA: return RBP_KEY_VOLUME_DOWN;
         case 0x040: return RBP_KEY_MENU;
+        case 0x19E: return RBP_KEY_POWER;
+        case 0x0E2: return RBP_KEY_MUTE;
+        case 0x0CD: return RBP_KEY_PLAY_PAUSE;
+        case 0x221: return RBP_KEY_VOICE;  /* AC Search / assistant */
+        case 0x089: return RBP_KEY_TV;     /* AC TV/input */
+        case 0x186: return RBP_KEY_TV;     /* G9N9N input key */
         case 0x223: return RBP_KEY_HOME;  /* AC Home */
         case 0x224: return RBP_KEY_BACK;  /* AC Back */
         default: return 0xFFFF;
@@ -155,6 +180,13 @@ bool hogp_decode_report(const hogp_report_map_t *map,uint8_t id,const uint8_t *d
             for(unsigned k=0;k<f->size;k++)value|=((data[(bit+k)/8]>>((bit+k)%8))&1u)<<k;
             uint32_t usage;
             if(f->variable) {if(!value)continue;usage=f->usage_min;}
+            else if(f->indexed) {
+                if(!value)continue; /* index 0 = no key pressed */
+                if(value<f->logical_min)continue;
+                uint32_t slot=(uint32_t)f->usage_base+value-f->logical_min;
+                if(value-f->logical_min>=f->usage_count || slot>=map->array_usage_count)continue;
+                usage=map->array_usages[slot];
+            }
             else {
                 if(value<f->logical_min || value-f->logical_min>(uint32_t)(f->usage_max-f->usage_min))return false;
                 usage=f->usage_min+value-f->logical_min;
