@@ -70,7 +70,7 @@ bool buddy_model_valid(const buddy_model_t *m) {
   if(!(seen&(UINT64_C(1)<<RBP_KEY_VOICE)))return false;
   for(unsigned i=0;i<m->raw_count;i++){
     const buddy_raw_key_t *b=&m->raw[i];
-    if(!b->key||b->key>=BUDDY_KEYS||!(seen&(UINT64_C(1)<<b->key))||!b->usage||(b->report!=1&&b->report!=3)||(b->report==1&&b->usage>255))return false;
+    if(!b->key||b->key>=BUDDY_KEYS||!(seen&(UINT64_C(1)<<b->key))||!b->usage)return false;
     for(unsigned j=0;j<i;j++)if(m->raw[j].report==b->report&&m->raw[j].usage==b->usage)return false;
   }
   return true;

@@ -111,7 +111,8 @@ bool rc003_atvv_on_control(rc003_atvv_t *a,const uint8_t*d,uint16_t len) {
          * not authorize padding missing fields or swapping codec/model. */
         if(a->stream_active || !atvv_parse_caps(d,len,&a->caps))return false;
 #ifdef RBP_MULTI_STANDALONE
-        if(a->caps.interaction != 0 && !(a->requested_interaction==1 && a->caps.interaction==1)) {
+        if(a->caps.interaction != 0 && a->caps.interaction != 3 &&
+           !(a->requested_interaction==1 && a->caps.interaction==1)) {
             rbp_fault_record(RBP_FAULT_ATVV,ATVV_CAPS_RESP,a->caps.interaction,0);
             return false; /* Peer must honor the advertised interaction models. */
         }
@@ -133,17 +134,34 @@ bool rc003_atvv_on_control(rc003_atvv_t *a,const uint8_t*d,uint16_t len) {
         /* RC003 profile: reference receivers reset to 0/0 on each capture.
          * Other profiles still require a trusted SYNC, not an assumed seed. */
         a->announced=false;
+        /* Hold-to-talk remotes carry no separate press notification: the
+         * validated start is the only press evidence, so offer the source edge
+         * before judging ownership. A competing or stale stream is still
+         * dropped, because the arbiter refuses it and the check below runs on
+         * the answer it just recorded. */
+        if(d[1]!=0 && a->sink.on_source_begin)a->sink.on_source_begin(a->sink.user);
         a->rejected_stream=d[1]!=0 && (!a->sink.want_voice || !a->sink.want_voice(a->sink.user));
         if(a->rejected_stream) {rc003_atvv_request_stop(a);return true;}
-        if(a->sink.on_source_begin)a->sink.on_source_begin(a->sink.user);
-        if(a->profile_init_without_sync){memset(a->codec_config,0,4);a->decoder_ready=true;announce_format(a);}
+        if(d[1]==0 && a->sink.on_source_begin)a->sink.on_source_begin(a->sink.user);
+        /* A remote-driven stream (HTT/PTT, id 1..0x80) is already capturing:
+         * waiting for SYNC discards the whole take whenever a remote omits or
+         * widens it. Reference receivers reset the ADPCM predictor to 0/0 per
+         * capture, so an assumed seed costs a few samples, not the utterance. */
+        if(a->profile_init_without_sync || d[1]!=0) {
+            memset(a->codec_config,0,4);a->decoder_ready=true;a->waiting_sync=false;
+            announce_format(a);
+        }
         if(stop_after_open)rc003_atvv_request_stop(a);
         return true;
     }
     case ATVV_AUDIO_SYNC: {
         if(!a->stream_active || a->failed || a->rejected_stream)return false;
         if(sync_expired(a)) {fault(a,RBP_END_SOURCE_DATA_LOST);return false;}
-        if(len!=7 || !codec_to_rate(d[1]) || !(a->caps.codecs&d[1]) || d[6]>88) {
+        /* Spec 4.3.2: payload is 6 bytes and any extra data must be ignored,
+         * so only a short frame is malformed. A seed already in force keeps
+         * the take instead of aborting it. */
+        if(len<7 || !codec_to_rate(d[1]) || !(a->caps.codecs&d[1]) || d[6]>88) {
+            if(a->decoder_ready)return false;
             await_sync(a,RBP_END_INVALID_ENCODED_DATA);return false;
         }
         uint16_t no=((uint16_t)d[2]<<8)|d[3];
@@ -197,7 +215,13 @@ void rc003_atvv_on_audio(rc003_atvv_t *a,const uint8_t*d,uint16_t len) {
     if(!d || !len || len>ATVV_MAX_FRAME || !a->caps_valid || !a->caps.frame_size) {
         await_sync(a,RBP_END_INVALID_ENCODED_DATA);return;
     }
-    if(!a->decoder_ready) {await_sync(a,RBP_END_INVALID_ENCODED_DATA);return;}
+    if(!a->decoder_ready) {
+        /* Arriving frames prove the remote is capturing; a SYNC that never
+         * came must not discard the take. Assume the reference 0/0 seed. */
+        rbp_fault_record(RBP_FAULT_ATVV,ATVV_AUDIO_SYNC,RBP_END_INVALID_ENCODED_DATA,a->frame_no);
+        memset(a->codec_config,0,4);a->decoder_ready=true;a->waiting_sync=false;
+        announce_format(a);
+    }
     a->last_audio_ms=a->now_ms;
     uint32_t bytes=a->frame_bytes+len;
     a->frame_no=(uint16_t)(a->frame_no+bytes/a->caps.frame_size);
